@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "waos-brush"
+version = "0.1.2"
+edition = "2024"
+publish = false
+
+[dependencies]
+brush-builtins = { git = "https://github.com/waos-dev/brush", rev = "7a3b54b56d0dd573e56d563d9517efc29f03885b" }
+brush-core = { git = "https://github.com/waos-dev/brush", rev = "7a3b54b56d0dd573e56d563d9517efc29f03885b" }
+brush-interactive = { git = "https://github.com/waos-dev/brush", rev = "7a3b54b56d0dd573e56d563d9517efc29f03885b", default-features = false, features = ["vt"] }
+send_wrapper = { version = "0.6", features = ["futures"] }
+tokio = { version = "1", features = ["macros", "rt", "sync"] }
+wasdk = { git = "https://github.com/waos-dev/waos", rev = "776647e824f286b7f7fb3680abac82260f6946fc" }
+
+[profile.release]
+panic = "abort"

@@ -1,0 +1,173 @@
+name: Release Ports
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'waos.app/**'
+      - '_patches/**'
+      - 'verify.sh'
+      - 'rust-toolchain.toml'
+  workflow_dispatch:
+    inputs:
+      ports:
+        description: 'Comma-separated port slugs to rebuild (e.g. brush,coreutils). Empty = changed since previous release.'
+        required: false
+        default: ''
+        type: string
+      force_all:
+        description: 'Rebuild all ports even if unchanged'
+        required: false
+        default: false
+        type: boolean
+      tag:
+        description: 'Optional release tag (default: ports-YYYY.MM.DD-<run_number>)'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: release-ports
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, verify, and publish ports
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Activate pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Cache Cargo registry and git checkouts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'waos.app/**/Cargo.toml', 'waos.app/**/build.sh') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Download latest WaOS Linux CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R waos-dev/waos -p "WaOS-*-linux-x86_64.tar.gz" -D "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP"/WaOS-*-linux-x86_64.tar.gz -C "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/waos"
+          "$RUNNER_TEMP/waos" --help
+
+      - name: Restore or install wasi-sdk 34 (for C ports like Lua)
+        id: wasi-sdk
+        uses: actions/cache@v4
+        with:
+          path: ~/wasi-sdk
+          key: wasi-sdk-34.0-x86_64-linux
+
+      - name: Download wasi-sdk 34
+        if: steps.wasi-sdk.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz \
+            | tar -xz -C "$HOME"
+          mv "$HOME"/wasi-sdk-34.0-* "$HOME/wasi-sdk"
+
+      - name: Build changed ports and verify all ports
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WASI_SDK: /home/runner/wasi-sdk
+          INPUT_PORTS: ${{ inputs.ports || '' }}
+          FORCE_ALL: ${{ inputs.force_all || false }}
+        run: |
+          set -euo pipefail
+          WAOS_BIN="$RUNNER_TEMP/waos"
+          PREV_DIR="$RUNNER_TEMP/prev-wapks"
+          mkdir -p "$PREV_DIR"
+
+          PREV_TAG="$(gh release list --limit 1 --json tagName --jq '.[0].tagName // ""')"
+          if [ -n "$PREV_TAG" ]; then
+            echo "Previous release: $PREV_TAG"
+            gh release download "$PREV_TAG" -p "*.wapk" -D "$PREV_DIR" || true
+          else
+            echo "No previous release found; building all ports."
+          fi
+
+          # Collect slugs that must be rebuilt.
+          REBUILD_SET=""
+          if [ "$FORCE_ALL" = "true" ] || [ -z "$PREV_TAG" ]; then
+            for dir in waos.app/*/; do
+              REBUILD_SET="$REBUILD_SET $(basename "$dir")"
+            done
+          elif [ -n "$INPUT_PORTS" ]; then
+            REBUILD_SET="$(echo "$INPUT_PORTS" | tr ',' ' ')"
+          else
+            # Detect ports changed since the previous release tag.
+            if git rev-parse "$PREV_TAG^{commit}" >/dev/null 2>&1; then
+              CHANGED_FILES="$(git diff --name-only "$PREV_TAG..HEAD")"
+            else
+              CHANGED_FILES=""
+            fi
+            if echo "$CHANGED_FILES" | grep -qE '^(_patches/|rust-toolchain\.toml)'; then
+              for dir in waos.app/*/; do
+                REBUILD_SET="$REBUILD_SET $(basename "$dir")"
+              done
+            else
+              for slug in $(echo "$CHANGED_FILES" | sed -n 's|^waos\.app/\([^/]*\)/.*|\1|p' | sort -u); do
+                REBUILD_SET="$REBUILD_SET $slug"
+              done
+            fi
+          fi
+          echo "Ports selected for rebuild:${REBUILD_SET:- (none - verify & reuse)}"
+
+          for dir in waos.app/*/; do
+            name="$(basename "$dir")"
+            version="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/manifest.toml" | head -n 1)"
+            wapk_name="waos.app-${name}${version:+-$version}.wapk"
+            prev_wapk="$PREV_DIR/$wapk_name"
+
+            must_build=0
+            for item in $REBUILD_SET; do
+              if [ "$item" = "$name" ]; then
+                must_build=1
+                break
+              fi
+            done
+
+            if [ "$must_build" -eq 0 ] && [ -f "$prev_wapk" ]; then
+              echo "==> Trying check-only reuse for waos.app/$name ($wapk_name)"
+              if ./verify.sh --check-only "waos.app/$name" "$prev_wapk" "$WAOS_BIN"; then
+                continue
+              fi
+              echo "warning: reused $wapk_name failed verification against latest WaOS; rebuilding" >&2
+            fi
+
+            ./verify.sh "waos.app/$name" "$WAOS_BIN"
+          done
+
+          "$WAOS_BIN" repo index _out/repo
+          cat _out/repo/index.json
+
+      - name: Create GitHub Release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag || '' }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          TAG="${INPUT_TAG:-ports-$(date -u +%Y.%m.%d)-${GITHUB_RUN_NUMBER}}"
+          assets=(_out/repo/*.wapk _out/repo/*.png _out/repo/index.json)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "WaOS Ports $TAG" \
+              --notes "Verified official WaOS ports (.wapk) and index.json."
+          fi

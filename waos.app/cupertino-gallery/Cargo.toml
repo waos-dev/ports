@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "waos-cupertino-gallery"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+cupertino-gallery = { git = "https://github.com/waos-dev/waft", rev = "009f59676c9b6a57f4cdf1763a2dc754567ff87d" }
+wasdk = { git = "https://github.com/waos-dev/waos", rev = "776647e824f286b7f7fb3680abac82260f6946fc" }
+wasdk-adapter-waft = { git = "https://github.com/waos-dev/waos", rev = "776647e824f286b7f7fb3680abac82260f6946fc" }
+
+[profile.release]
+panic = "abort"
